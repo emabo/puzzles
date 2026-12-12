@@ -95,6 +95,8 @@
 
 #ifdef STANDALONE_SOLVER
 #include <stdarg.h>
+#include <time.h>
+#include <errno.h>
 static int solver_show_working, solver_recurse_depth;
 #endif
 
@@ -3681,10 +3683,6 @@ static char *new_game_desc(const game_params *params, random_state *rs,
     kblocks = NULL;
     kgrid = (params->killer) ? snewn(area, digit) : NULL;
 
-#ifdef STANDALONE_SOLVER
-    assert(!"This should never happen, so we don't need to create blocknames");
-#endif
-
     /*
      * Loop until we get a grid of the required difficulty. This is
      * nasty, but it seems to be unpleasantly hard to generate
@@ -5712,46 +5710,159 @@ const struct game thegame = {
 
 #ifdef STANDALONE_SOLVER
 
+/*
+ * Format a grid as a single line of cr*cr characters, row by row,
+ * using the same characters as grid_text_format.
+ */
+static char *grid_oneline_text_format(int cr, bool xtype, digit *grid)
+{
+    int i, area = cr*cr;
+    char *ret = snewn(area+1, char);
+
+    for (i = 0; i < area; i++) {
+        digit d = grid[i];
+
+        if (d == 0)
+            ret[i] = (xtype && (ondiag0(i) || ondiag1(i))) ? '_' : '.';
+        else if (d <= 9)
+            ret[i] = '0' + d;
+        else
+            ret[i] = 'a' + d-10;
+    }
+    ret[area] = '\0';
+    return ret;
+}
+
+/*
+ * Generate a new game description. The solver's working is never
+ * shown during generation: the block structures built by the
+ * generator have no block names, which verbose output relies on.
+ */
+static char *generate_desc(const game_params *p, random_state *rs)
+{
+    char *aux = NULL, *desc;
+    int saved_show_working = solver_show_working;
+
+    solver_show_working = 0;
+    desc = new_game_desc(p, rs, &aux, false);
+    solver_show_working = saved_show_working;
+    sfree(aux);
+
+    return desc;
+}
+
+static void usage(FILE *fp, const char *prog)
+{
+    fprintf(fp,
+            "usage: %s [-g | -v] [--seed SEED] <params>[:<desc>]\n"
+            "\n"
+            "  -g           print the difficulty rating, then the solution\n"
+            "               on a single line\n"
+            "  -v           show the solver's working\n"
+            "  --seed SEED  random seed for generation (default: current time)\n"
+            "\n"
+            "With <params>:<desc>, solve the given puzzle.\n"
+            "With <params> alone, generate a new puzzle and print its\n"
+            "description; with -g also print the parameters before it.\n"
+            "\n"
+            "<params> is <c>x<r> (or <n> for <n>x<n>) followed by options:\n"
+            "  j    jigsaw          x    X diagonals      k    killer\n"
+            "  symmetry: a (none), r2 (default), r4, m2, md2, m4, md4, m8\n"
+            "  difficulty: dt (trivial, default), db (basic),\n"
+            "              di (intermediate), da (advanced), de (extreme),\n"
+            "              du (unreasonable)\n"
+            "e.g. 3x3dt, 3x3xr4da, 9jdi, 3x3kdb\n", prog);
+}
+
 int main(int argc, char **argv)
 {
+    const char *prog = argv[0];
     game_params *p;
     game_state *s;
-    char *id = NULL, *desc;
+    char *id = NULL, *desc, *desc_gen = NULL;
     const char *err;
     bool grade = false;
     struct difficulty dlev;
+    char seedbuf[40];
+    bool seed_given = false;
 
     while (--argc > 0) {
-        char *p = *++argv;
-        if (!strcmp(p, "-v")) {
+        char *arg = *++argv;
+        if (!strcmp(arg, "-v")) {
             solver_show_working = true;
-        } else if (!strcmp(p, "-g")) {
+        } else if (!strcmp(arg, "-g")) {
             grade = true;
-        } else if (*p == '-') {
-            fprintf(stderr, "%s: unrecognised option `%s'\n", argv[0], p);
+        } else if (!strcmp(arg, "--seed")) {
+            char *end;
+            long long seed;
+            if (argc < 2) {
+                fprintf(stderr, "%s: --seed needs an argument\n", prog);
+                return 1;
+            }
+            argc--;
+            arg = *++argv;
+            errno = 0;
+            seed = strtoll(arg, &end, 10);
+            if (errno || end == arg || *end) {
+                fprintf(stderr, "%s: invalid seed `%s'\n", prog, arg);
+                return 1;
+            }
+            sprintf(seedbuf, "%lld", seed);
+            seed_given = true;
+        } else if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            usage(stdout, prog);
+            return 0;
+        } else if (*arg == '-') {
+            fprintf(stderr, "%s: unrecognised option `%s'\n", prog, arg);
             return 1;
         } else {
-            id = p;
+            id = arg;
         }
     }
 
     if (!id) {
-        fprintf(stderr, "usage: %s [-g | -v] <game_id>\n", argv[0]);
+        usage(stderr, prog);
         return 1;
     }
-
-    desc = strchr(id, ':');
-    if (!desc) {
-        fprintf(stderr, "%s: game id expects a colon in it\n", argv[0]);
-        return 1;
-    }
-    *desc++ = '\0';
 
     p = default_params();
-    decode_params(p, id);
+
+    desc = strchr(id, ':');
+    if (desc) {
+        *desc++ = '\0';
+        decode_params(p, id);
+    } else {
+        random_state *rs;
+
+        decode_params(p, id);
+        err = validate_params(p, true);
+        if (err) {
+            fprintf(stderr, "%s: %s\n", prog, err);
+            free_params(p);
+            return 1;
+        }
+        if (!seed_given)
+            sprintf(seedbuf, "%lld", (long long)time(NULL));
+        rs = random_new(seedbuf, strlen(seedbuf));
+        desc = desc_gen = generate_desc(p, rs);
+        random_free(rs);
+
+        if (grade) {
+            printf("%s\n\n", id);
+            printf("Dim: %dx%d\n", p->c, p->r);
+            printf("X type: %d\n", p->xtype);
+            printf("Killer: %d\n", p->killer);
+            printf("Symm: %d\n", p->symm);
+            printf("Diff: %d\n\n", p->diff);
+        }
+        printf("%s\n", desc);
+    }
+
     err = validate_desc(p, desc);
     if (err) {
-        fprintf(stderr, "%s: %s\n", argv[0], err);
+        fprintf(stderr, "%s: %s\n", prog, err);
+        free_params(p);
+        sfree(desc_gen);
         return 1;
     }
     s = new_game(NULL, p, desc);
@@ -5760,6 +5871,8 @@ int main(int argc, char **argv)
     dlev.maxkdiff = DIFF_KINTERSECT;
     solver(s->cr, s->blocks, s->kblocks, s->xtype, s->grid, s->kgrid, &dlev);
     if (grade) {
+        char *line;
+
 	printf("Difficulty rating: %s\n",
 	       dlev.diff==DIFF_BLOCK ? "Trivial (blockwise positional elimination only)":
 	       dlev.diff==DIFF_SIMPLE ? "Basic (row/column/number elimination required)":
@@ -5777,9 +5890,19 @@ int main(int argc, char **argv)
 		   dlev.kdiff==DIFF_KSUMS ? "Intermediate (sum possibilities)":
 		   dlev.kdiff==DIFF_KINTERSECT ? "Advanced (sum region intersections)":
 		   "INTERNAL ERROR: unrecognised difficulty code");
-    } else {
-        printf("%s\n", grid_text_format(s->cr, s->blocks, s->xtype, s->grid));
+        printf("d%d\n", dlev.diff);
+        line = grid_oneline_text_format(s->cr, s->xtype, s->grid);
+        printf("%s\n", line);
+        sfree(line);
+    } else if (!desc_gen || solver_show_working) {
+        char *text = grid_text_format(s->cr, s->blocks, s->xtype, s->grid);
+        printf("%s\n", text);
+        sfree(text);
     }
+
+    free_game(s);
+    free_params(p);
+    sfree(desc_gen);
 
     return 0;
 }
